@@ -492,6 +492,9 @@ import { Recorder, Replayer, judge } from 'replayguard';
 ## 示例输出
 
 > 以下全部是 `node examples/demo.mjs` 与 CLI 的**真实输出**，直接复制自运行结果。
+>
+> 其中**耗时、时钟读数、轨迹起点**每次运行都会不同（那是真实时间，不是缺陷），
+> 其余部分（结论、发现、规则码、哈希前缀）是稳定的。
 
 ### 回放判定：完全一致
 
