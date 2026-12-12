@@ -5,9 +5,22 @@
  */
 
 export { Recorder, record } from './recorder.mjs';
-export { Replayer, replay, FINDING_CODES, STEP_STATUS } from './replayer.mjs';
+import { isReplayedStatus } from './replayer.mjs';
+export {
+  Replayer,
+  replay,
+  FINDING_CODES,
+  STEP_STATUS,
+  isReplayedStatus,
+} from './replayer.mjs';
 export { judge, VERDICTS, EVIDENCE, exitCodeFor } from './verdict.mjs';
 export { diffTrajectories, formatDiff, lcsAlign } from './diff.mjs';
+export {
+  buildPlan,
+  summarizePlan,
+  hasInterval,
+  intervalsOverlap,
+} from './concurrency.mjs';
 export {
   auditSource,
   auditTrajectory,
@@ -33,13 +46,19 @@ export {
   renderAuditText,
   renderDiffText,
 } from './report.mjs';
-export { installEntropy, ENTROPY_SOURCES, restoreEntropyValue } from './entropy.mjs';
+export {
+  installEntropy,
+  ENTROPY_SOURCES,
+  restoreEntropyValue,
+  rawNanos,
+} from './entropy.mjs';
 export {
   ReplayGuardError,
   ReplayDivergenceError,
   ReplayMissingStepError,
   ReplayRecordedError,
   TrajectoryIntegrityError,
+  ERROR_CODES,
 } from './errors.mjs';
 
 /** 活动会话在全局对象上的键。用 Symbol.for 保证跨模块实例可见。 */
@@ -87,7 +106,7 @@ export async function verifyReplay(trajectory, fn, options = {}) {
   }
   const coverage = {
     recorded: replayer.events.length,
-    replayed: replayer.provenance.filter((p) => p.status === 'replayed').length,
+    replayed: replayer.provenance.filter((p) => isReplayedStatus(p.status)).length,
   };
   const verdict = judge(replayer.findings, { coverage });
   return { replayer, verdict, agentError, coverage };

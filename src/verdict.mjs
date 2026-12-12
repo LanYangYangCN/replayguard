@@ -126,7 +126,7 @@ function summarize(verdict, evidence, findings, options) {
       : '';
   switch (verdict) {
     case VERDICTS.FAITHFUL:
-      return `回放与录制逐字节一致${covText}：证据可信，行为未改变。`;
+      return `回放与录制的每一步输入输出一致${covText}：证据可信，行为未改变。`;
     case VERDICTS.DIVERGED:
       return `步骤输入发生变化${covText}：证据可信，Agent 行为确实改变了。`;
     case VERDICTS.NON_DETERMINISTIC:

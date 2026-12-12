@@ -128,12 +128,29 @@ describe('Recorder', () => {
     });
   });
 
-  test('序列化是确定性的', async () => {
-    // 固定 startedAt，让整条轨迹（含头部哈希与链上每一环）逐字节可复现。
-    // 注意：不能只比较条目部分 —— 条目里的 prevHash 派生自头部哈希，
-    // 头部里带着毫秒级时间戳，两次录制只要跨了毫秒边界就会不一样。
-    // （这里没有熵访问，所以整份输出可以完全相同；一旦读了时钟就不行，
-    //   那属于设计如此，见下面 startedAt 那个用例的注释。）
+  test('序列化是纯函数：同一份条目必然产出同样的字节', async () => {
+    const rec = new Recorder({ name: 'x', startedAt: '2026-01-01T00:00:00.000Z' });
+    await rec.llm('a', { x: 1 }, async () => 'ok');
+    const first = rec.toJSONL();
+    const second = rec.toJSONL();
+    rec.dispose();
+    assert.equal(first, second);
+  });
+
+  test('两次录制的语义内容一致，但字节不再一致', async () => {
+    // v0.2.0 起每个事件带 t0/t1（相对录制起点的纳秒，单调时钟实测）。
+    //
+    // 为什么记真实时间，而不是直接记"谁和谁并发"这种推论：
+    //   关系是推论，时间是事实。存了事实才能在需要时重算关系，
+    //   也才能在报告里解释"为什么判定为并发"。
+    //
+    // 为什么必须进哈希链：
+    //   否则有人可以改时间戳，把真实依赖伪装成并发，
+    //   让"顺序被破坏"降级成一条无害提示。改时间即断链，这条防伪造就成立。
+    //
+    // 代价（必须诚实声明）：轨迹文件**不再逐字节可复现**。
+    // 但语义内容 —— 步骤序列、输入输出指纹 —— 依然完全可复现，
+    // 而保真性判定本来就只看这些。
     const make = async () => {
       const rec = new Recorder({ name: 'x', startedAt: '2026-01-01T00:00:00.000Z' });
       await rec.llm('a', { x: 1 }, async () => 'ok');
@@ -143,7 +160,25 @@ describe('Recorder', () => {
     };
     const a = await make();
     const b = await make();
-    assert.equal(a, b);
+
+    const semantic = (text) =>
+      text
+        .trim()
+        .split('\n')
+        .map((line) => {
+          const obj = JSON.parse(line);
+          return {
+            t: obj.t,
+            seq: obj.seq,
+            kind: obj.kind,
+            name: obj.name,
+            inputHash: obj.inputHash,
+            outputHash: obj.outputHash,
+          };
+        });
+
+    assert.deepEqual(semantic(a), semantic(b), '步骤序列与输入输出指纹必须完全一致');
+    assert.notEqual(a, b, '带真实时序的轨迹文件不再逐字节相同（设计如此）');
   });
 
   test('startedAt 可显式指定，不传时用当前时间', async () => {

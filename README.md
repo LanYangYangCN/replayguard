@@ -1,13 +1,13 @@
 # replayguard
 
-> 智能体轨迹回放保真性门禁 —— **证明这次回放真的复现了原始运行，而不是编了一个故事**。
+> **v0.2.0** · 智能体轨迹回放保真性门禁 —— **证明这次回放真的复现了原始运行，而不是编了一个故事**。
 
 一个零依赖的 Node.js 工具：把 Agent 的每一次 LLM 调用、工具调用记录成带哈希链的轨迹，
 在回放时**逐项核对**这次回放是否忠实 —— 然后给出**分层的结论**：
 这次失败到底是「证据不可用」还是「行为真的变了」。
 
 ```
-零依赖 · 无第三方包 · Node ≥ 20.6 · 145 个测试用例 · 全程离线可演示
+零依赖 · 无第三方包 · Node ≥ 20.6 · **164** 个测试用例 · 全程离线可演示
 ```
 
 ---
@@ -16,6 +16,7 @@
 
 - [它解决什么痛点](#它解决什么痛点)
 - [核心洞察：两层结论](#核心洞察两层结论)
+- [并发不是违规](#并发不是违规)
 - [和现有工具的区别](#和现有工具的区别)
 - [快速开始](#快速开始)
 - [它到底做了什么](#它到底做了什么)
@@ -51,7 +52,7 @@
 | `replay divergence detection trajectory` | 0 | 0 |
 | `determinism audit agent trace` | 4 | 0 |
 
-**这个空缺是有代价的。** 现有工具都默认「回放 = 原运行」。而这个假设在四种情况下会悄悄失效：
+**这个空缺是有代价的。** 现有工具都默认「回放 = 原运行」。而这个假设在五种情况下会悄悄失效：
 
 1. **输入漂移**
    你改了 prompt 或工具参数的构造方式，代码现在传给边界另一侧的输入变了。
@@ -67,6 +68,11 @@
 
 4. **记录被改**
    轨迹是证据。被手改过的证据不能用来下结论 —— 但没有任何工具会告诉你这件事。
+
+5. **并发顺序抖动被误判**（v0.2.0 新增修掉的）
+   两个互不依赖的工具并发调用，完成顺序每次都可能不同。
+   线性比对会把它判成「步骤顺序被破坏」——**一个假阳性**，
+   而假阳性会训练用户忽略这条告警，等真违规来的时候也一起忽略。
 
 第 1 条最要命。**这是 Agent 开发里的「海森堡 bug」**：你观察它的时候，它就变了。
 开发者盯着一条看似正常的回放轨迹，修改代码，再回放一次 —— 轨迹变了，
@@ -98,9 +104,66 @@ replayguard 的立场：**回放的忠实性是一个需要被证明的命题，
 | 证据层 | `CONTAMINATED` | 回放混入了录制之外的数据 | ❌ 证据不可用 |
 | 证据层 | `NON_DETERMINISTIC` | 熵泄漏，回放不可复现 | ❌ 请勿下结论 |
 | 行为层 | `DIVERGED` | 输入变了 → 行为确实变了 | ✅ 这正是你要的信号 |
-| 行为层 | `FAITHFUL` | 与录制逐字节一致 | ✅ 行为未改变 |
+| 行为层 | `FAITHFUL` | 每一步输入输出一致 | ✅ 行为未改变 |
 
 证据层优先于行为层。**证据不可信时，工具会明说「别下结论」**，而不是给你一个红色的 CI。
+
+---
+
+## 并发不是违规
+
+这是 v0.2.0 的核心，也是 v0.1.0 最大的一个坑。
+
+**问题**：两个互不依赖的工具并发调用。`Promise.all([fetch_a(), fetch_b()])` ——
+`fetch_b` 抢在 `fetch_a` 之前完成，是完全正常的、**与正确性无关**的事。
+但线性比对会把完成顺序的差异当成「步骤顺序被破坏」。
+
+v0.1.0 实测：3 步的并发 agent 回放后得到 **4 条发现 / 2 条 error / `CONTAMINATED` / 覆盖 0/3**。
+全是假阳性。
+
+**解法**：不再用「线性序列」思考并发，而是用 **happens-before 偏序**。
+
+```
+时间区间重叠  ⇒  没有因果关系  ⇒  顺序互换不构成违规
+```
+
+具体做法：
+
+1. **录制时记下每一步的时间区间** `[t0, t1]`（单调时钟，纳秒级）。
+2. **回放时从区间推出偏序**：
+   - `a.t1 <= b.t0` ⇒ `a` happens-before `b` ⇒ `a` 是 `b` 的前驱；
+   - 区间重叠 ⇒ 两者并发，**没有**先后关系。
+3. **匹配时只从「前驱已满足」的候选里选**（ready-set 匹配），
+   而不是按顺序硬对。
+4. **并发步骤换了先后 ⇒ 记一条 `RG016`（info 级），不阻断**。
+   真正的前驱被破坏 ⇒ `RG013`（error 级），照旧阻断。
+
+```
+v0.1.0：并发回放 → 4 条发现 / 2 error / CONTAMINATED / 覆盖 0/3   ← 全是假阳性
+v0.2.0：并发回放 → 1 条 info  / FAITHFUL   / TRUSTED  / 覆盖 3/3   ← 正确
+```
+
+上面这组数字是**真跑出来的**，复现脚本在仓库里：
+
+```bash
+npm run repro    # examples/repro-concurrency.mjs
+```
+
+它跑的是同一份 agent 代码两次 —— 行为完全一致，只是完成顺序不同。
+在 v0.1.0 的代码上跑它，你会看到上面那行 `CONTAMINATED`。
+
+**前驱集合用极大元约简**：串行 N 步里第 i 步有 i-1 个前驱，全存是 O(N²)。
+但传递性保证只存「极大元」（传递冗余的那些可省）就够 ——
+线性算法即可，与偏序语义完全等价。
+
+**父子关系用 `AsyncLocalStorage` 推断，不用同步栈**：
+同步栈分不清「嵌套在 a 里」和「与 a 并发」——
+`Promise.all([rec.tool('a'), rec.tool('b')])` 里调用 b 时 a 的 thunk 还挂在栈上，
+栈顶仍是 a，b 会被误判成 a 的子步骤，导致前驱成环、整体退化成线性链。
+`AsyncLocalStorage` 跟随异步调用链，只有真在 a 的 thunk 里调用的才算孩子。
+
+> 这三条（偏序 / 极大元约简 / ALS）也是本项目与所有竞品最实在的差别 ——
+> Day 12 检索的 5 组并发机制词全部 0 命中，竞品只记线性序列。
 
 ---
 
@@ -112,6 +175,7 @@ replayguard 的立场：**回放的忠实性是一个需要被证明的命题，
 | 回放轨迹 | ✅ | ✅ | 部分 |
 | **验证回放是否忠实** | ✅ **这是核心** | ❌ 默认假设忠实 | ❌ |
 | **区分"证据无效"与"行为变了"** | ✅ 两层结论 | ❌ 单一红绿 | ❌ |
+| **并发顺序抖动不误判** | ✅ 偏序 + ready-set | ❌ 线性序列比对 | — |
 | **回放时永不发起真实调用** | ✅ 强制 | 部分（静默降级是常见坑） | — |
 | 篡改检测 | ✅ 哈希链 | ❌ | ❌ |
 | 确定性静态审计 | ✅ 源码级 | ❌ | ❌ |
@@ -126,8 +190,8 @@ replayguard 的立场：**回放的忠实性是一个需要被证明的命题，
 
 ```bash
 git clone <this-repo> && cd replayguard
-node examples/demo.mjs        # 一次跑完五种结论，全程离线
-npm test                      # 145 个测试用例
+node examples/demo.mjs        # 一次跑完五种结论 + 并发场景，全程离线
+npm test                      # **164** 个测试用例
 ```
 
 ### 30 秒上手
@@ -153,14 +217,28 @@ replayguard record --agent ./my-agent.mjs --out traj.jsonl
 replayguard replay --agent ./my-agent.mjs --traj traj.jsonl
 ```
 
+### 并发步骤
+
+并发调用**不用做任何特殊处理**——包一层就行，偏序是自动推出来的：
+
+```js
+// 这两个调用的完成顺序每次都可能不同，但它们之间没有因果关系。
+// replayguard 认得出这是并发，不会报"顺序被破坏"。
+const [a, b] = await Promise.all([
+  s.tool('fetch_a', { id: 1 }, async () => api.get('/a')),
+  s.tool('fetch_b', { id: 2 }, async () => api.get('/b')),
+]);
+```
+
 ---
 
 ## 它到底做了什么
 
 ### 1. 录制：把边界穿越变成证据
 
-`session.step(kind, name, inputs, fn)` 记录三样东西：**输入**（含内容指纹）、
-**输出**（含内容指纹）、**成败**。thunk 正常执行、异常照常抛出 —— 录制不改变被录制代码的行为。
+`session.step(kind, name, inputs, fn)` 记录六样东西：**输入**（含内容指纹）、
+**输出**（含内容指纹）、**成败**、**时间区间** `[t0, t1]`、**父步骤**、**显式依赖**。
+thunk 正常执行、异常照常抛出 —— 录制不改变被录制代码的行为。
 
 同时接管五个熵源，把「不可复现的量」也变成记录：
 
@@ -174,6 +252,10 @@ Date.now · Math.random · crypto.randomUUID · performance.now · process.hrtim
 > 实现细节：Node 运行时自身（定时器、http 解析器）也会调用 `process.hrtime.bigint()`。
 > replayguard 通过调用栈判定「这次熵访问是不是被测代码发起的」，避免把运行时噪声记进账本
 > 导致假警报。
+>
+> v0.2.0 新增：步骤的**时间区间**用另一条时钟测 —— 模块加载时就抓好的
+> `process.hrtime.bigint` 原始引用（不受熵接管补丁影响）。
+> 否则时间读数会进熵账本，导致回放时账本错位。
 
 ### 2. 回放：只核对，不执行
 
@@ -193,11 +275,15 @@ Date.now · Math.random · crypto.randomUUID · performance.now · process.hrtim
 
 见[上文两层结论](#核心洞察两层结论)。
 
-### 4. 差分：LCS 对齐，不是按下标硬比
+### 4. 差分：规范序对齐，不是按下标硬比
 
 一次工具调用被跳过之后，后面所有步骤都错位了。逐下标比对会把「一处改动」报成「全线飘红」。
-replayguard 用**最长公共子序列**对齐两条轨迹，输出 `equal / changed / added / removed`，
+
+v0.2.0 的做法是：先把两条轨迹各自映射到**规范序**（偏序的拓扑排序，同层按 seq 字典序打破平局），
+再在规范序上做**最长公共子序列**对齐，输出 `equal / changed / added / removed`，
 并精确指出**首个差异**。
+
+规范序保证「完成顺序翻转但语义相同」的两份轨迹比对结果仍然是 `identical`。
 
 ### 5. 审计：静态扫源码，揪出没被接管的非确定性
 
@@ -221,18 +307,38 @@ replayguard 用**最长公共子序列**对齐两条轨迹，输出 `equal / cha
 
 ## 规则码表
 
-| 码 | 规则 | 含义 | 结论 |
+回放码（`FINDING_CODES`）、异常码（`ERROR_CODES`）、审计码（`AUDIT_CODES`）三套互不重叠。
+异常对象的 `code` 字段携带的就是**导致它的那条发现的码**——
+所以 `catch (e) { if (e.code === 'RG010') ... }` 就能直接分流。
+
+| 码 | 规则 | 含义 | 级别 / 结论 |
 |---|---|---|---|
-| `RG001` | `TRAJECTORY_TAMPERED` | 哈希链断裂，记录被改过 | `TAMPERED` |
-| `RG002` | — | 录制时该步骤就是失败的，回放如实重抛异常 | — |
-| `RG010` | `INPUT_DRIFT` | 步骤输入与录制不一致 | `DIVERGED` |
-| `RG011` | `STEP_MISSING` | 录制里没有这一步 | `CONTAMINATED` |
-| `RG012` | `STEP_UNREACHABLE` | 录制里有这一步，回放没走到 | 警告 |
-| `RG013` | `STEP_ORDER_CHANGED` | 步骤顺序变了 | `CONTAMINATED` |
-| `RG020` | `ENTROPY_LEDGER_EXHAUSTED` | 熵账本用尽，回放不可复现 | `NON_DETERMINISTIC` |
-| `RG020` | `ENTROPY_MISATTRIBUTED` | 录制时在步骤内的熵，重放时在步骤外 | `NON_DETERMINISTIC` |
-| `RG020` | `ENTROPY_SOURCE_MISMATCH` | 同一位置的熵源被换掉了 | `NON_DETERMINISTIC` |
-| `RG030`–`RG036` | 审计规则 | 见[上文](#5-审计静态扫源码揪出没被接管的非确定性) | — |
+| `RG000` | `ReplayGuardError` | 通用异常基类 | — |
+| `RG001` | `TRAJECTORY_TAMPERED` | 哈希链断裂，记录被改过 | ❌ `TAMPERED` |
+| `RG002` | `RECORDED_FAILURE` | 录制时这一步就是失败的，回放如实重抛 | ❌ 错误 |
+| `RG010` | `INPUT_DRIFT` | 步骤输入与录制不一致 | ❌ `DIVERGED` |
+| `RG011` | `STEP_MISSING` | 录制里没有这一步 | ❌ `CONTAMINATED` |
+| `RG012` | `STEP_UNREACHABLE` | 录制里有这一步，回放没走到 | ⚠️ 警告 |
+| `RG013` | `STEP_ORDER_CHANGED` | **真正的依赖顺序**被破坏 | ❌ `CONTAMINATED` |
+| `RG014` | `STEP_REPEATED` | 同一步骤回放时执行了第二次 | ❌ `CONTAMINATED` |
+| `RG015` | `STEP_SKIPPED` | 因前面顺序错乱被跳过的步骤又出现了 | ❌ `CONTAMINATED` |
+| `RG016` | `CONCURRENT_REORDER` | 并发步骤换了先后 —— 无害的调度抖动 | · 信息（**不阻断**） |
+| `RG020` | `ENTROPY_*` | 熵账本对不上（三个变体，见下） | ❌ `NON_DETERMINISTIC` |
+| `RG030` | `UNCONTROLLED_CLOCK` | 无参 `new Date()` | ❌ 错误 |
+| `RG031` | `UNCONTROLLED_NETWORK` | 裸 `fetch(...)` | ⚠️ 警告 |
+| `RG032` | `UNCONTROLLED_IO` | 裸 `fs.readFileSync(...)` | ⚠️ 警告 |
+| `RG033` | `GLOBAL_ENTROPY` | 步骤外的熵访问 | ⚠️ 警告 |
+| `RG034` | `CONTROLLED_ENTROPY` | `Math.random()` 位置不对 | · 提示 |
+| `RG035` | `UNCONTROLLED_PROCESS` | `execSync` / `spawn` | ⚠️ 警告 |
+| `RG036` | `RECORDED_FAILURE` | 录制时这一步就是失败的（轨迹侧） | · 提示 |
+
+`RG020` 的三个变体共用一个码，靠 `rule` 区分：
+
+| `rule` | 触发条件 |
+|---|---|
+| `ENTROPY_LEDGER_EXHAUSTED` | 回放期间读了熵，但录制里没有对应记录 |
+| `ENTROPY_MISATTRIBUTED` | 录制时在步骤**内**读的熵，回放时在步骤**外**读 |
+| `ENTROPY_SOURCE_MISMATCH` | 同一位置的熵源被换掉了 |
 
 ---
 
@@ -245,16 +351,28 @@ replayguard verify  <traj.jsonl> [--json]
 replayguard audit   <traj.jsonl> [--src <file> ...] [--json]
 replayguard diff    <a.jsonl> <b.jsonl> [--json]
 replayguard show    <traj.jsonl>
+replayguard version
+replayguard help
 ```
 
 | 子命令 | 作用 | 退出码 |
 |---|---|---|
-| `record` | 录制一次运行，产出轨迹文件 | 0 = 正常 |
+| `record` | 录制一次运行，产出轨迹文件 | 0 = 正常，2 = 用法错误 |
 | `replay` | 回放并判定保真性 | 0 = `FAITHFUL`，1 = 有发现，2 = 用法错误 |
 | `verify` | 校验哈希链完整性 | 0 = 完整，1 = 断裂 |
 | `audit` | 确定性审计（轨迹 + 源码） | 0 = 无错误级发现，1 = 有 |
 | `diff` | 两条轨迹的差分 | 0 = 完全一致，1 = 有差异 |
-| `show` | 打印轨迹内容 | 0 |
+| `show` | 打印轨迹内容 | 0 = 正常 |
+| `version` | 打印版本号 | 0 = 正常 |
+| `--version` | 同 `version` | 0 = 正常 |
+| `-v` | 同 `version` | 0 = 正常 |
+| `help` | 打印帮助 | 0 = 正常 |
+| `--help` | 同 `help` | 0 = 正常 |
+| `-h` | 同 `help` | 0 = 正常 |
+
+**退出码**：0 = 通过、1 = 发现问题、2 = 用法错误。
+2 与 1 分开，是为了让 CI 能区分「代码有问题」和「你命令敲错了」——
+全红一片但看不出是哪一类，是排查时最烦的事。
 
 **`--policy`**：`collect`（默认）跑完整条轨迹、收集全部发现，适合 CI 门禁；
 `throw` 在第一个问题处立刻抛异常，适合交互式调试。
@@ -267,7 +385,7 @@ replayguard show    <traj.jsonl>
 "整条都变了"，而不是"到底哪一步变了"。固定后头部与创世哈希可复现。
 
 > 注意：固定 `--started-at` **不会**让整条轨迹逐字节相同。条目里记的是 agent
-> 真实读到的熵值（时钟、随机数），两次运行本来就不一样 —— 那是设计如此，
+> 真实读到的熵值（时钟、随机数）和**真实耗时**，两次运行本来就不一样 —— 那是设计如此，
 > 不是缺陷。要做 golden file，比对的是**步骤结构与回放结论**，不是原始字节。
 
 ---
@@ -294,7 +412,10 @@ replayer.finalize();
 const verdict = judge(replayer.findings, {
   coverage: {
     recorded: replayer.events.length,
-    replayed: replayer.provenance.filter((p) => p.status === 'replayed').length,
+    // 注意：用 isReplayedStatus，不要写 `status === 'replayed'`。
+    // 并发步的状态是 'concurrent'，只认 'replayed' 会把并发步漏出覆盖数，
+    // 让「明明全部回放出来了」显示成覆盖不全 —— v0.1.0 踩过这个坑。
+    replayed: replayer.provenance.filter((p) => isReplayedStatus(p.status)).length,
   },
 });
 
@@ -302,6 +423,16 @@ console.log(verdict.verdict);        // FAITHFUL | DIVERGED | ...
 console.log(verdict.trustworthy);     // 证据能不能当证据用
 console.log(verdict.summary);         // 一句话结论
 console.log(replayer.firstDivergence());  // 首个偏离（含录制输入 vs 现在输入）
+```
+
+想直接看并发关系长什么样：
+
+```js
+import { buildPlan, summarizePlan } from 'replayguard';
+
+const plan = buildPlan(replayer.events);
+console.log(summarizePlan(plan));
+// { mode: 'partial-order', steps: 5, concurrentPairs: 1, groups: [[2, 3]] }
 ```
 
 ---
@@ -319,6 +450,7 @@ console.log(replayer.firstDivergence());  // 首个偏离（含录制输入 vs �
 | 内容哈希 | `node:crypto` |
 | 测试框架 | `node:test` + `node:assert` |
 | 子进程（CLI 拉起被测程序） | `node:child_process` |
+| 异步上下文（父子步骤推断） | `node:async_hooks`（`AsyncLocalStorage`） |
 | 预加载钩子（`--import`） | Node ≥ 20.6 内置，无需 loader 库 |
 
 ### 环境要求
@@ -331,12 +463,19 @@ console.log(replayer.firstDivergence());  // 首个偏离（含录制输入 vs �
 
 ```bash
 npm test                 # 全部测试
-npm run demo             # 离线演示（五种结论）
+npm run demo             # 离线演示（五种结论 + 并发场景）
+npm run repro            # 复现 v0.1.0 的并发假阳性，并展示修复后的结论
 npm run lint             # 语法检查
+npm run sync             # 文档与实现对账（README ↔ 代码）
 
 node src/cli.mjs --help          # 直接跑
 npm link && replayguard --help   # 安装成全局命令
 ```
+
+### 代码规模
+
+- src/ 下 **13** 个模块（单向外向 DAG，无循环依赖）
+- 公开导出 **54** 个
 
 ### 作为库使用
 
@@ -352,7 +491,22 @@ import { Recorder, Replayer, judge } from 'replayguard';
 
 ## 示例输出
 
-### 回放判定（终端）
+> 以下全部是 `node examples/demo.mjs` 与 CLI 的**真实输出**，直接复制自运行结果。
+
+### 回放判定：完全一致
+
+```
+replayguard · 回放保真性报告
+规模：3 个录制步骤 · 3 次熵访问 · 覆盖 3/3 步
+
+  结论    FAITHFUL  完全一致
+  证据    TRUSTED  可信
+  说明    回放与录制的每一步输入输出一致（覆盖 3/3 步）：证据可信，行为未改变。
+
+发现（0）：没有任何问题。
+```
+
+### 回放判定：输入漂移
 
 ```
 replayguard · 回放保真性报告
@@ -374,37 +528,64 @@ replayguard · 回放保真性报告
   现在输入  {"messages":[{"content":"你是笔记助手（提示词版本 v2）","role":"system"},{"content":"请总结 /notes.txt 的内容","role":"user"}],"temperature":0}
 ```
 
-### 证据不可用时
+### 回放判定：并发顺序抖动（v0.2.0 新增）
 
 ```
-  结论    CONTAMINATED  证据污染
-  证据    UNTRUSTED  不可信
-  说明    回放与录制对不上（覆盖 2/3 步）：轨迹已混入录制之外的数据，证据不可用。
+replayguard · 回放保真性报告
+规模：5 个录制步骤 · 3 次熵访问 · 覆盖 5/5 步
 
-发现（2）
-  ✗ [RG011] STEP_MISSING               录制里没有 "tool:unknown_tool" 这一步（录制第 2 步是 "llm:summarize"）—— 若放行就会发起真实调用
-  ✗ [RG011] STEP_MISSING               录制在第 3 步就结束了，重放却还要执行 "summarize"
+  结论    FAITHFUL  完全一致
+  证据    TRUSTED  可信
+  说明    回放与录制的每一步输入输出一致（覆盖 5/5 步）：证据可信，行为未改变。
+
+发现（1）
+  · [RG016] CONCURRENT_REORDER         步骤 "slow_tool" 与 "fast_tool" 在录制时是并发的（时间区间重叠，没有因果关系），回放里换了先后顺序 —— 属于调度抖动，不影响保真性
+      tool:fast_tool（seq=3）与 tool:slow_tool（seq=2）在录制时并发
 ```
+
+> 对照 v0.1.0：同样的场景会得到 **2 条 error + `CONTAMINATED` + 覆盖 0/5**。
+> 那两条「错误」说的其实是「你这次的网络返回得快一点」。
+
+### 查看轨迹：并发簇与耗时
+
+```
+$ replayguard show conc.jsonl
+轨迹：agent-concurrent   起点 2026-12-12T02:59:15.424Z
+步骤 5 个 · 熵访问 3 次
+并发簇 1 组：#2,3
+
+  ·  熵 Date.now = 1797044355427  (步骤外)
+  ·  熵 Date.now = [CARD]  (步骤 0)
+    0  llm:plan  0.25ms  in 1c1cd54992… out d2bdf77747…
+    1  tool:read_notes  0.08ms  in 03eea150f3… out 473e981f12…
+    3  tool:fast_tool  ‖并发#1  0.02ms  in e5848d1167… out 77a1cef7a2…
+    2  tool:slow_tool  ‖并发#1  20.40ms  in e3960cb90a… out 92a132e6da…
+    4  llm:summarize  0.07ms  in 2393ae60d6… out 7b9f410371…
+  ·  熵 Date.now = 1797044355449  (步骤外)
+```
+
+注意 `3` 排在 `2` 前面 —— 那是**完成顺序**。
+`‖并发#1` 标出它们属于同一个并发簇。
 
 ### 确定性审计
 
 ```
 replayguard · 确定性审计
-源码：examples/fixtures/sample-agent.mjs
+源码：./examples/fixtures/sample-agent.mjs
 轨迹：agent-v1
 
 发现（5）：错误 1 · 警告 3 · 提示 1
 
   ✗ [RG030] UNCONTROLLED_CLOCK         无参 new Date() 直接读系统时钟，未被回放接管 —— 每次运行结果都不同
-      examples/fixtures/sample-agent.mjs:2  new Date()
+      ./examples/fixtures/sample-agent.mjs:2  new Date()
   ⚠ [RG033] GLOBAL_ENTROPY             有 2 次熵访问发生在录制步骤之外 —— 回放时靠全局账本对齐，代码结构一变就会整体错位
       数量 2  {"Date.now":2}
   ⚠ [RG031] UNCONTROLLED_NETWORK       直接调用 fetch —— 必须包在录制步骤里，否则回放会发起真实请求
-      examples/fixtures/sample-agent.mjs:4  fetch(
+      ./examples/fixtures/sample-agent.mjs:4  fetch(
   ⚠ [RG032] UNCONTROLLED_IO            直接读取文件系统 —— 必须包在录制步骤里，否则回放会读到变化的数据
-      examples/fixtures/sample-agent.mjs:5  readFileSync(
+      ./examples/fixtures/sample-agent.mjs:5  readFileSync(
   · [RG034] CONTROLLED_ENTROPY         Math.random 已被回放接管，但必须在步骤外使用（否则熵会被算进步骤内部账本）
-      examples/fixtures/sample-agent.mjs:6  Math.random(
+      ./examples/fixtures/sample-agent.mjs:6  Math.random(
 ```
 
 ### 轨迹差分
@@ -414,6 +595,7 @@ replayguard · 轨迹差分
   A：agent-v1   B：agent-v2
   相同 1 · 变更 2 · 新增 0 · 移除 0
   熵访问 A=3 B=3
+  比对模式 偏序（已按规范序对齐）
 
   ~  llm:plan  (输入+输出变了)
   =  tool:read_notes
@@ -477,14 +659,27 @@ CI 上的读法很重要：**退出码 1 不一定是"Agent 坏了"**。
    宁可多报一次让人确认，也不要悄悄给出一个不可信的结论。
 
 4. **只覆盖单进程的 Agent。** 跨进程 / 分布式编排的轨迹需要额外的分布式时钟与 ID 方案。
+   并发判定同理：`AsyncLocalStorage` 只能看到本进程内的异步调用链。
 
 5. **不做语义判断。** 它回答"这次回放忠不忠实"、"行为变没变"，
    不回答"这次输出好不好"。后者是 eval 工具的活（见 [promptregress](../promptregress)）。
 
-6. **轨迹文件不是逐字节可复现的。** 条目里记的是 agent 真实读到的熵值
-   （时钟、随机数），同一份代码跑两次，熵值必然不同 —— 轨迹之间的可比性靠
-   `--started-at`（固定创世哈希）+ `replayguard diff`（LCS 对齐）来保证，
-   而不是靠原始字节比对。
+6. **轨迹文件不是逐字节可复现的。** 两个原因，v0.2.0 加了第二个：
+   - 条目里记的是 agent 真实读到的熵值（时钟、随机数），同一份代码跑两次必然不同；
+   - v0.2.0 起，步骤的**时间区间** `[t0, t1]` 也进了哈希链。
+     这是**故意的**：否则有人可以改时间戳，把真实依赖伪装成并发，
+     让「顺序被破坏」降级成一条无害提示。改时间即断链，这条防伪造就成立。
+     代价是轨迹文件字节每次都不同 —— 但**语义内容**（步骤序列、输入输出指纹）依然完全可复现，
+     而保真性判定本来就只看这些。
+
+7. **并发判定是保守的。** 「时间区间重叠 ⇒ 没有因果关系」是**代理推断**，不是证明。
+   如果两个步骤在业务上真有依赖，但实现上恰好并行启动（靠共享状态协调），
+   replayguard 会把它们当成并发、只记 info 而不阻断。
+   **宁可漏报一次，也不误报一次** —— 一个天天误报的告警等于没有告警。
+
+8. **只认显式声明的依赖之外的那层推断。** `step()` 支持 `options.dependsOn`
+   显式声明前驱（数字 seq 或步骤名），但默认靠时间推断。
+   跨进程的依赖、时间被系统时钟调整打断的极端情况，推断可能出错。
 
 ---
 
@@ -492,7 +687,8 @@ CI 上的读法很重要：**退出码 1 不一定是"Agent 坏了"**。
 
 - [promptregress](../promptregress) —— 提示词回归测试门禁：统计显著才判退化，不依赖 LLM 当裁判
 - [ctxguard](../ctxguard) —— 上下文防火墙：Agent 上下文的敏感信息与越权边界检查
-- [callguard](../callguard) —— MCP 工具策略网关：声明式策略 + 运行时强制
+- [callguard](../callguard) —— MCP 工具策略网关：声明型策略 + 运行时强制
+- [ctxretain](../ctxretain) —— 上下文留存契约：跨轮对话里哪些事实必须保住
 
 ## 许可证
 

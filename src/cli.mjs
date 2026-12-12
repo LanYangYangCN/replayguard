@@ -21,6 +21,7 @@ import path from 'node:path';
 
 import { parseTrajectory, selectEntropy, selectEvents, verifyChain } from './trajectory.mjs';
 import { diffTrajectories } from './diff.mjs';
+import { buildPlan } from './concurrency.mjs';
 import { auditSource, auditTrajectory, mergeFindings } from './audit.mjs';
 import { judge } from './verdict.mjs';
 import { renderText, renderJson, renderJUnit, renderAuditText, renderDiffText } from './report.mjs';
@@ -29,7 +30,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const RECORD_HOOK = path.join(HERE, 'hooks', 'record-hook.mjs');
 const REPLAY_HOOK = path.join(HERE, 'hooks', 'replay-hook.mjs');
 
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 
 /** 用法错误：写到 stderr 后以退出码 2 结束。 */
 class UsageError extends Error {}
@@ -300,17 +301,35 @@ function cmdShow(args) {
   const events = selectEvents(trajectory.items);
   const entropy = selectEntropy(trajectory.items);
 
+  // 并发簇：同一簇里的步骤在录制时是同时跑的，它们之间没有因果关系
+  const plan = buildPlan(events);
+  const clusterOf = new Map();
+  (plan.groups ?? []).forEach((group, i) => {
+    for (const seq of group) clusterOf.set(seq, i + 1);
+  });
+
   const lines = [];
   lines.push(`轨迹：${trajectory.header.name ?? '(未命名)'}   起点 ${trajectory.header.startedAt}`);
   lines.push(`步骤 ${events.length} 个 · 熵访问 ${entropy.length} 次`);
+  if (plan.groups?.length) {
+    lines.push(
+      `并发簇 ${plan.groups.length} 组：` + plan.groups.map((g) => `#${g.join(',')}`).join(' '),
+    );
+  }
   lines.push('');
   for (const item of trajectory.items) {
     if (item.t === 'x') {
       lines.push(`  ·  熵 ${item.source} = ${JSON.stringify(item.value)}  (${item.step === null ? '步骤外' : `步骤 ${item.step}`})`);
     } else {
       const status = item.ok ? '' : '  [失败]';
+      const cluster = clusterOf.get(item.seq);
+      const conc = cluster ? `  ‖并发#${cluster}` : '';
+      const span =
+        typeof item.t0 === 'number' && typeof item.t1 === 'number'
+          ? `  ${((item.t1 - item.t0) / 1e6).toFixed(2)}ms`
+          : '';
       lines.push(
-        `  ${String(item.seq).padStart(3)}  ${item.kind}:${item.name}${status}  ` +
+        `  ${String(item.seq).padStart(3)}  ${item.kind}:${item.name}${status}${conc}${span}  ` +
           `in ${shortHash(item.inputHash)}… out ${shortHash(item.outputHash)}…`,
       );
     }

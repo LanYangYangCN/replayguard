@@ -19,6 +19,7 @@ export function createAgent(options = {}) {
     extraClockReads = 0,
     callUnknownTool = false,
     failSummarize = false,
+    concurrentTools = false,
   } = options;
 
   const messages = [
@@ -49,6 +50,24 @@ export function createAgent(options = {}) {
 
     for (let i = 0; i < extraClockReads; i += 1) {
       Date.now(); // 额外的步骤外读时钟：用来演示熵泄漏
+    }
+
+    // 两个真正并发的工具调用。
+    //
+    // 关键点：Promise.all 的两个参数是**先求值再 await**的，
+    // 所以两个工具的 t0 都落在对方 t1 之前 —— 时间区间重叠 ⇒ 没有因果关系。
+    // 慢的那个故意拖长，让**完成顺序与启动顺序相反**：
+    // 录制时 fast_tool 先完成，回放时回放器按启动顺序同步匹配（slow_tool 先），
+    // 于是形成一次"并发重排" —— v0.1.0 会误报成 STEP_ORDER_CHANGED，
+    // v0.2.0 识别为无因果关系的调度抖动，只记一条 info。
+    if (concurrentTools) {
+      await Promise.all([
+        s.tool('slow_tool', { id: 'slow' }, async () => {
+          await new Promise((r) => setTimeout(r, 20));
+          return 'slow-result';
+        }),
+        s.tool('fast_tool', { id: 'fast' }, async () => 'fast-result'),
+      ]);
     }
 
     const summary = await s.llm(

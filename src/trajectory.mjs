@@ -18,12 +18,22 @@
 
 import { canonicalize, canonicalJson, hashString, hashValue } from './canonical.mjs';
 
-export const TRAJECTORY_VERSION = 1;
+export const TRAJECTORY_VERSION = 2;
 
 export const ITEM_EVENT = 'e';
 export const ITEM_ENTROPY = 'x';
 
-/** 创建一条步骤事件（尚未入链）。 */
+/**
+ * 创建一条步骤事件（尚未入链）。
+ *
+ * v0.2.0 起多记录了三样**时序与结构**信息：
+ *   - `t0` / `t1`：步骤开始与结束的时刻（相对录制起点的纳秒，单调时钟）。
+ *     有了区间才能判断两个步骤是否并发 —— 时间重叠就意味着没有因果关系。
+ *   - `parent`：父步骤的 seq（嵌套调用时才有）。父子关系天然是因果关系。
+ *   - `dependsOn`：显式声明的前置步骤 seq 列表。
+ *
+ * 这三个字段都进哈希链：谁改了时序信息，链立刻断。
+ */
 export function createEvent({
   seq,
   kind,
@@ -33,6 +43,10 @@ export function createEvent({
   output = null,
   error = null,
   meta = {},
+  t0 = null,
+  t1 = null,
+  parent = null,
+  dependsOn = null,
 }) {
   const event = {
     t: ITEM_EVENT,
@@ -44,6 +58,10 @@ export function createEvent({
     output: ok ? canonicalize(output) : null,
     error: ok ? null : canonicalize(error),
     meta: canonicalize(meta),
+    t0,
+    t1,
+    parent,
+    dependsOn: Array.isArray(dependsOn) ? [...dependsOn] : [],
   };
   // 指纹单独存一份，方便报告里直接读，也避免报告方重复算错
   event.inputHash = hashValue(inputs);

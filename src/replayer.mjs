@@ -26,6 +26,7 @@
 
 import { canonicalize, hashValue } from './canonical.mjs';
 import { installEntropy, fallbackEntropyValue, restoreEntropyValue } from './entropy.mjs';
+import { buildPlan } from './concurrency.mjs';
 import {
   ReplayDivergenceError,
   ReplayMissingStepError,
@@ -45,6 +46,9 @@ export const FINDING_CODES = Object.freeze({
   STEP_MISSING: 'RG011',
   STEP_UNREACHABLE: 'RG012',
   STEP_ORDER: 'RG013',
+  STEP_REPEATED: 'RG014',
+  STEP_SKIPPED: 'RG015',
+  CONCURRENT_REORDER: 'RG016',
   ENTROPY_LEAK: 'RG020',
 });
 
@@ -53,9 +57,15 @@ export const STEP_STATUS = Object.freeze({
   REPLAYED: 'replayed', // 输入完全一致，输出来自录制
   DIVERGED: 'diverged', // 输入变了，输出仍取自录制 —— 不可信
   REORDERED: 'reordered', // 顺序变了，输出仍取自录制 —— 不可信
+  CONCURRENT: 'concurrent', // 与录制并发的一步换了先后 —— 无害的调度抖动
   MISSING: 'missing', // 录制里没有这一步，无输出
   UNREACHABLE: 'unreachable', // 录制里有这一步但回放没走到
 });
+
+/** 这些状态表示"这一步确实被回放出来了"。 */
+export function isReplayedStatus(status) {
+  return status === STEP_STATUS.REPLAYED || status === STEP_STATUS.CONCURRENT;
+}
 
 export class Replayer {
   /**
@@ -80,6 +90,22 @@ export class Replayer {
     this.events = selectEvents(trajectory.items);
     this.ledger = selectEntropy(trajectory.items);
 
+    /**
+     * v0.2.0：执行计划。
+     *
+     * 步骤序列**不是线性的**。并发步骤之间没有因果关系，
+     * 谁先结束只取决于调度。因此匹配不能靠"数组下标 + 游标"，
+     * 要靠偏序：只有前置步骤都执行完了，这一步才可以被回放。
+     *
+     * 没有时间信息的老轨迹（v1）会自动降级成线性链，语义与 v0.1.0 一致。
+     */
+    this.plan = buildPlan(this.events);
+
+    /** 已被回放命中的步骤 seq */
+    this.consumed = new Set();
+    /** 因顺序错乱被跳过的步骤 seq（之后再出现即视为冲突） */
+    this.unreachable = new Set();
+
     /** 发现的列表 */
     this.findings = [];
     /** 每一步的来源记录 */
@@ -90,6 +116,21 @@ export class Replayer {
     this.cursor = 0;
     this.ledgerCursor = 0;
     this.stepStack = [];
+
+    /**
+     * 熵账本的消费状态。
+     *
+     * v0.1.0 用"游标 + 连续跳过"来消费账本：跳过步骤 S 时，
+     * 只跳过账本**开头连续**属于 S 的条目。并发下这会错位 ——
+     * S 的熵条目可能夹在别的步骤的条目中间（谁先结束谁先进数组），
+     * 于是 S 的条目没被跳过，后面步骤的熵就串位了，
+     * 回放会误报「熵源换了位置」。
+     *
+     * v0.2.0 改成**逐条标记**：每个条目各自记是否已被消费，
+     * 跳过一个步骤就是把它的所有条目一次性标记掉，与它们在数组里的位置无关。
+     */
+    this.ledgerConsumed = new Array(this.ledger.length).fill(false);
+    this.ledgerPos = 0;
 
     // 证据链先验一遍：被改过的记录后面的一切结论都不成立
     const integrity = verifyChain(this.items, this.header.hash);
@@ -122,7 +163,12 @@ export class Replayer {
   /** 回放期间提供熵值：严格按录制顺序发牌，发完就是泄漏。 */
   serveEntropy(source, computeReal) {
     void computeReal; // 回放模式永远不碰真实熵
-    const entry = this.ledger[this.ledgerCursor];
+
+    // 跳过已被标记掉的条目（属于已回放步骤内部的熵）
+    while (this.ledgerPos < this.ledger.length && this.ledgerConsumed[this.ledgerPos]) {
+      this.ledgerPos += 1;
+    }
+    const entry = this.ledgerPos < this.ledger.length ? this.ledger[this.ledgerPos] : null;
 
     if (!entry) {
       this.addFinding({
@@ -157,26 +203,85 @@ export class Replayer {
       });
     }
 
+    this.ledgerConsumed[this.ledgerPos] = true;
+    this.ledgerPos += 1;
     this.ledgerCursor += 1;
     const value = restoreEntropyValue(entry.value);
     this.entropyServed.push({ source, value, ledgerIndex: entry.idx });
     return value;
   }
 
-  /** 跳过归属于某个步骤的熵记录（它们在录制时是 thunk 内部消费的）。 */
+  /**
+   * 跳过归属于某个步骤的熵记录（它们在录制时是 thunk 内部消费的）。
+   *
+   * 逐条标记而不是"跳过开头连续的一段" —— 并发步骤的熵条目在数组里是交错的，
+   * 连续跳会漏掉夹在中间的条目。
+   */
   skipEntropyOfStep(seq) {
-    while (this.ledgerCursor < this.ledger.length && this.ledger[this.ledgerCursor].step === seq) {
-      this.ledgerCursor += 1;
+    for (let i = 0; i < this.ledger.length; i += 1) {
+      if (this.ledger[i].step === seq) this.ledgerConsumed[i] = true;
     }
   }
 
-  /** 在 cursor 之后找到第一个 (kind, name) 匹配的事件。 */
-  findMatchAfter(cursor, kind, name) {
-    for (let i = cursor; i < this.events.length; i += 1) {
-      const ev = this.events[i];
-      if (ev.kind === kind && ev.name === name) return i;
+  // ---------------------------------------------------------------- 偏序匹配
+
+  /** 某个步骤的前置步骤是否都已执行。 */
+  predecessorsSatisfied(event) {
+    const preds = this.plan.predecessors.get(event.seq) ?? [];
+    for (const p of preds) {
+      if (!this.consumed.has(p)) return false;
     }
-    return -1;
+    return true;
+  }
+
+  /** 某个步骤还有哪些前置步骤没被执行（传递闭包）。 */
+  unmetPredecessors(event) {
+    const seen = new Set();
+    const stack = [...(this.plan.predecessors.get(event.seq) ?? [])];
+    while (stack.length > 0) {
+      const seq = stack.pop();
+      if (seen.has(seq)) continue;
+      seen.add(seq);
+      for (const p of this.plan.predecessors.get(seq) ?? []) stack.push(p);
+    }
+    return [...seen].filter((s) => !this.consumed.has(s)).sort((a, b) => a - b);
+  }
+
+  /** 两个步骤是不是在同一并发簇里（录制时它们之间就没有因果关系）。 */
+  sameCluster(seqA, seqB) {
+    for (const group of this.plan.groups ?? []) {
+      if (group.includes(seqA) && group.includes(seqB)) return true;
+    }
+    return false;
+  }
+
+  /** 把被越过的前置步骤标记为不可达。 */
+  markUnreachable(seqList) {
+    for (const seq of seqList) {
+      const skipped = this.plan.bySeq.get(seq);
+      if (!skipped) continue;
+      this.unreachable.add(seq);
+      this.provenance.push({
+        index: this.provenance.length,
+        seq: skipped.seq,
+        kind: skipped.kind,
+        name: skipped.name,
+        status: STEP_STATUS.UNREACHABLE,
+        inputHash: null,
+        recordedInputHash: skipped.inputHash,
+        recordedOutputHash: skipped.outputHash,
+        recordedInputs: skipped.inputs,
+        actualInputs: null,
+      });
+      this.addFinding({
+        code: FINDING_CODES.STEP_UNREACHABLE,
+        rule: 'STEP_UNREACHABLE',
+        severity: 'warn',
+        message: `录制的步骤 "${skipped.name}" 在重放中没有被执行`,
+        details: { seq: skipped.seq, kind: skipped.kind, name: skipped.name },
+      });
+      this.skipEntropyOfStep(skipped.seq);
+    }
   }
 
   // ---------------------------------------------------------------- 公开
@@ -192,126 +297,93 @@ export class Replayer {
   async step(kind, name, inputs, fn) {
     void fn;
 
-    const expected = this.events[this.cursor];
-    let matchedIndex = -1;
-    let status = STEP_STATUS.MISSING;
+    const pending = this.plan.events.filter((e) => !this.consumed.has(e.seq));
+    const candidates = pending.filter(
+      (e) => e.kind === kind && e.name === name && !this.unreachable.has(e.seq),
+    );
 
-    if (!expected) {
-      this.addFinding({
-        code: FINDING_CODES.STEP_MISSING,
-        rule: 'STEP_MISSING',
-        severity: 'error',
-        message: `录制在第 ${this.cursor} 步就结束了，重放却还要执行 "${name}"`,
-        details: { kind, name, cursor: this.cursor },
-      });
-      if (this.policy === 'throw') {
-        throw new ReplayMissingStepError(
-          `录制已结束，重放却请求了步骤 "${name}"（不会发起真实调用）`,
-          { kind, name, cursor: this.cursor },
-        );
-      }
-      this.provenance.push({
-        index: this.provenance.length,
-        seq: null,
-        kind,
-        name,
-        status,
-        inputHash: hashValue(inputs),
-        recordedInputHash: null,
-        recordedOutputHash: null,
-        recordedInputs: null,
-        actualInputs: canonicalize(inputs),
-      });
-      this.cursor += 1;
+    if (candidates.length === 0) {
+      this.reportUnmatchable(kind, name, pending, inputs);
       return undefined;
     }
 
-    if (expected.kind === kind && expected.name === name) {
-      matchedIndex = this.cursor;
-      status = STEP_STATUS.REPLAYED;
+    const ready = candidates.filter((e) => this.predecessorsSatisfied(e));
+
+    let matched;
+    let status;
+
+    if (ready.length === 0) {
+      // 候选都还有没走完的前置步骤 —— 依赖顺序真的被破坏了。
+      // 注意这和"并发重排"是两回事：并发重排的前置步骤是**已满足**的。
+      matched = candidates[0];
+      status = STEP_STATUS.REORDERED;
+      const unmet = this.unmetPredecessors(matched);
+      const expected = unmet.length > 0 ? this.plan.bySeq.get(unmet[0]) : null;
+      const expectedLabel = expected
+        ? `${expected.kind}:${expected.name}`
+        : `${matched.kind}:${matched.name}`;
+      this.addFinding({
+        code: FINDING_CODES.STEP_ORDER,
+        rule: 'STEP_ORDER_CHANGED',
+        severity: 'error',
+        message:
+          `步骤顺序变了：录制要求先执行 "${expectedLabel}"，` +
+          `重放却先执行了 "${kind}:${name}"`,
+        details: {
+          expected: expected
+            ? { seq: expected.seq, kind: expected.kind, name: expected.name }
+            : { seq: matched.seq, kind: matched.kind, name: matched.name },
+          actual: { kind, name },
+          matched: { seq: matched.seq, kind: matched.kind, name: matched.name },
+          unmetPredecessors: unmet,
+        },
+      });
+      if (this.policy === 'throw') {
+        throw new ReplayDivergenceError(
+          `步骤顺序变了：录制要求先执行 "${expectedLabel}"，实际先执行了 "${name}"`,
+          { kind, name },
+        );
+      }
+      this.markUnreachable(unmet);
     } else {
-      const later = this.findMatchAfter(this.cursor + 1, kind, name);
-      if (later >= 0) {
-        matchedIndex = later;
-        status = STEP_STATUS.REORDERED;
+      matched = ready[0];
+      // 是不是一次"并发重排"？
+      // 基准是**录制的完成顺序**（录制当时实际发生的先后），
+      // 不是内部归一化用的规范序 —— 后者是分析产物，拿它当基准会得出
+      // "什么都没变"的假象。
+      const recordedPending = this.plan.recordedEvents.filter(
+        (e) => !this.consumed.has(e.seq) && !this.unreachable.has(e.seq),
+      );
+      const expectedFirst = recordedPending[0];
+      if (
+        expectedFirst &&
+        expectedFirst.seq !== matched.seq &&
+        this.sameCluster(expectedFirst.seq, matched.seq)
+      ) {
+        // 录制时它们本来就并发（时间区间重叠，没有因果关系）——
+        // 顺序抖动不影响保真性，只记一条提示，不阻断。
+        status = STEP_STATUS.CONCURRENT;
         this.addFinding({
-          code: FINDING_CODES.STEP_ORDER,
-          rule: 'STEP_ORDER_CHANGED',
-          severity: 'error',
+          code: FINDING_CODES.CONCURRENT_REORDER,
+          rule: 'CONCURRENT_REORDER',
+          severity: 'info',
           message:
-            `步骤顺序变了：录制里第 ${this.cursor} 步是 "${expected.kind}:${expected.name}"，` +
-            `重放却先执行了 "${kind}:${name}"`,
+            `步骤 "${name}" 与 "${expectedFirst.name}" 在录制时是并发的（时间区间重叠，没有因果关系），` +
+            '回放里换了先后顺序 —— 属于调度抖动，不影响保真性',
           details: {
-            expected: { seq: expected.seq, kind: expected.kind, name: expected.name },
-            actual: { kind, name },
-            fromIndex: this.cursor,
-            toIndex: later,
+            first: {
+              seq: expectedFirst.seq,
+              kind: expectedFirst.kind,
+              name: expectedFirst.name,
+            },
+            second: { seq: matched.seq, kind: matched.kind, name: matched.name },
           },
         });
-        if (this.policy === 'throw') {
-          throw new ReplayDivergenceError(
-            `步骤顺序变了：录制第 ${this.cursor} 步应为 "${expected.name}"，实际执行了 "${name}"`,
-            { kind, name },
-          );
-        }
-        // 被跳过的录制步骤记为不可达
-        for (let i = this.cursor; i < later; i += 1) {
-          const skipped = this.events[i];
-          this.provenance.push({
-            index: this.provenance.length,
-            seq: skipped.seq,
-            kind: skipped.kind,
-            name: skipped.name,
-            status: STEP_STATUS.UNREACHABLE,
-            inputHash: null,
-            recordedInputHash: skipped.inputHash,
-            recordedOutputHash: skipped.outputHash,
-            recordedInputs: skipped.inputs,
-            actualInputs: null,
-          });
-          this.addFinding({
-            code: FINDING_CODES.STEP_UNREACHABLE,
-            rule: 'STEP_UNREACHABLE',
-            severity: 'warn',
-            message: `录制的步骤 "${skipped.name}" 在重放中没有被执行`,
-            details: { seq: skipped.seq, kind: skipped.kind, name: skipped.name },
-          });
-          this.skipEntropyOfStep(skipped.seq);
-        }
       } else {
-        this.addFinding({
-          code: FINDING_CODES.STEP_MISSING,
-          rule: 'STEP_MISSING',
-          severity: 'error',
-          message:
-            `录制里没有 "${kind}:${name}" 这一步（录制第 ${this.cursor} 步是 ` +
-            `"${expected.kind}:${expected.name}"）—— 若放行就会发起真实调用`,
-          details: { kind, name, cursor: this.cursor, expectedName: expected.name },
-        });
-        if (this.policy === 'throw') {
-          throw new ReplayMissingStepError(
-            `录制里没有 "${kind}:${name}" 这一步（不会发起真实调用）`,
-            { kind, name },
-          );
-        }
-        this.provenance.push({
-          index: this.provenance.length,
-          seq: null,
-          kind,
-          name,
-          status,
-          inputHash: hashValue(inputs),
-          recordedInputHash: null,
-          recordedOutputHash: null,
-          recordedInputs: null,
-          actualInputs: canonicalize(inputs),
-        });
-        this.cursor += 1;
-        return undefined;
+        status = STEP_STATUS.REPLAYED;
       }
     }
 
-    const matched = this.events[matchedIndex];
     const actualInputHash = hashValue(inputs);
     const inputHash = matched.inputHash;
 
@@ -355,7 +427,8 @@ export class Replayer {
       actualInputs: canonicalize(inputs),
     });
 
-    this.cursor = matchedIndex + 1;
+    this.consumed.add(matched.seq);
+    this.cursor = this.consumed.size;
 
     if (!matched.ok) {
       const err = new ReplayRecordedError(
@@ -367,6 +440,73 @@ export class Replayer {
     }
 
     return matched.output;
+  }
+
+  /**
+   * 报告"这一步在录制里对不上"。
+   *
+   * 分三种情形，不能混成一条消息 —— 混了就没法判断是代码改了还是工具错了：
+   *   - 录制里根本没有这一步（RG011）
+   *   - 录制里有，但已经回放过了（RG014，同一步执行了两次）
+   *   - 录制里有，但因顺序错乱被跳过（RG015）
+   */
+  reportUnmatchable(kind, name, pending, inputs) {
+    const alreadyUsed = this.plan.events.find(
+      (e) => this.consumed.has(e.seq) && e.kind === kind && e.name === name,
+    );
+    const skipped = this.plan.events.find(
+      (e) => this.unreachable.has(e.seq) && e.kind === kind && e.name === name,
+    );
+
+    let code = FINDING_CODES.STEP_MISSING;
+    let rule = 'STEP_MISSING';
+    let message;
+
+    if (alreadyUsed) {
+      code = FINDING_CODES.STEP_REPEATED;
+      rule = 'STEP_REPEATED';
+      message =
+        `步骤 "${kind}:${name}" 在录制里只出现过一次（seq=${alreadyUsed.seq}），` +
+        '回放却执行了第二次';
+    } else if (skipped) {
+      code = FINDING_CODES.STEP_SKIPPED;
+      rule = 'STEP_SKIPPED';
+      message =
+        `步骤 "${kind}:${name}" 在录制里存在（seq=${skipped.seq}），` +
+        '但前面发生了顺序错乱、它已经被跳过，回放却又执行了它';
+    } else if (pending.length > 0) {
+      message =
+        `录制里没有 "${kind}:${name}" 这一步（录制接下来是 ` +
+        `"${pending[0].kind}:${pending[0].name}"）—— 若放行就会发起真实调用`;
+    } else {
+      message =
+        `录制在走完 ${this.plan.events.length} 步后就结束了，` +
+        `重放却还要执行 "${name}"`;
+    }
+
+    this.addFinding({
+      code,
+      rule,
+      severity: 'error',
+      message,
+      details: { kind, name },
+    });
+    if (this.policy === 'throw') {
+      throw new ReplayMissingStepError(`${message}（不会发起真实调用）`, { kind, name });
+    }
+
+    this.provenance.push({
+      index: this.provenance.length,
+      seq: null,
+      kind,
+      name,
+      status: STEP_STATUS.MISSING,
+      inputHash: hashValue(inputs),
+      recordedInputHash: null,
+      recordedOutputHash: null,
+      recordedInputs: null,
+      actualInputs: canonicalize(inputs),
+    });
   }
 
   llm(name, inputs, fn) {
@@ -383,30 +523,10 @@ export class Replayer {
 
   /** 回放结束后的收尾检查：录制里还有没走到的步骤。 */
   finalize() {
-    while (this.cursor < this.events.length) {
-      const ev = this.events[this.cursor];
-      this.provenance.push({
-        index: this.provenance.length,
-        seq: ev.seq,
-        kind: ev.kind,
-        name: ev.name,
-        status: STEP_STATUS.UNREACHABLE,
-        inputHash: null,
-        recordedInputHash: ev.inputHash,
-        recordedOutputHash: ev.outputHash,
-        recordedInputs: ev.inputs,
-        actualInputs: null,
-      });
-      this.addFinding({
-        code: FINDING_CODES.STEP_UNREACHABLE,
-        rule: 'STEP_UNREACHABLE',
-        severity: 'warn',
-        message: `录制的步骤 "${ev.name}" 在重放中没有被执行`,
-        details: { seq: ev.seq, kind: ev.kind, name: ev.name },
-      });
-      this.skipEntropyOfStep(ev.seq);
-      this.cursor += 1;
-    }
+    const remaining = this.plan.events.filter(
+      (e) => !this.consumed.has(e.seq) && !this.unreachable.has(e.seq),
+    );
+    this.markUnreachable(remaining.map((e) => e.seq));
     return this;
   }
 

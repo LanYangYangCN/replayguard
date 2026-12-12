@@ -11,11 +11,12 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 import { Recorder } from '../src/recorder.mjs';
-import { Replayer } from '../src/replayer.mjs';
+import { Replayer, isReplayedStatus } from '../src/replayer.mjs';
 import { judge } from '../src/verdict.mjs';
 import { diffTrajectories } from '../src/diff.mjs';
 import { auditSource, auditTrajectory } from '../src/audit.mjs';
 import { parseTrajectory, serializeTrajectory, verifyChain } from '../src/trajectory.mjs';
+import { buildPlan, summarizePlan } from '../src/concurrency.mjs';
 import { createAgent } from './fixtures/agent-kit.mjs';
 
 // 被审计的示例源码：故意写得不干净，用来演示确定性审计能找到什么。
@@ -37,7 +38,10 @@ const head = (title) => {
 function verdictOf(replayer) {
   const coverage = {
     recorded: replayer.events.length,
-    replayed: replayer.provenance.filter((p) => p.status === 'replayed').length,
+    // 用 isReplayedStatus 而不是 `status === 'replayed'`：
+    // 并发步的状态是 'concurrent'，只认 'replayed' 会把并发步漏出覆盖数，
+    // 让「明明全部回放出来了」显示成覆盖不全。
+    replayed: replayer.provenance.filter((p) => isReplayedStatus(p.status)).length,
   };
   return judge(replayer.findings, { coverage });
 }
@@ -141,6 +145,55 @@ head('步骤 3 · 回放与判定');
   await createAgent()(replayer);
   replayer.finalize();
   showVerdict('3.5 手工改过轨迹后回放 →', verdictOf(replayer));
+  replayer.dispose();
+}
+
+// ---------------------------------------------------------------- 并发
+//
+// 这一段是 v0.2.0 的核心。它演示的是「并发顺序抖动**不是**违规」：
+// 两个工具调用的时间区间重叠 ⇒ 彼此没有因果关系 ⇒ 谁先谁后无所谓。
+//
+// 注意它需要**单独录一份**轨迹：并发步骤得出现在录制里，回放才有东西可比。
+
+head('步骤 3.6 · 并发工具调用：顺序抖动不是违规');
+
+{
+  // 录制：两个并发工具，slow_tool 慢 → 完成顺序与启动顺序相反
+  const concRecorder = new Recorder({ name: 'demo-concurrent' });
+  await createAgent({ concurrentTools: true })(concRecorder);
+  concRecorder.dispose();
+  concRecorder.finalize();
+
+  const concTrajectory = parseTrajectory(concRecorder.toJSONL());
+  const concEvents = concTrajectory.items.filter((i) => i.t === 'e');
+  const plan = buildPlan(concEvents);
+  const summary = summarizePlan(plan);
+
+  line(`  录制了 ${concEvents.length} 步，其中并发簇 ${summary.groups.length} 组`);
+  for (const g of summary.groups) {
+    // groups 里装的是 seq 数组，不是事件本身 —— 要回 bySeq 查。
+    const label = g
+      .map((seq) => {
+        const e = plan.bySeq.get(seq);
+        return e ? `${e.kind}:${e.name}` : `seq=${seq}`;
+      })
+      .join(' ‖ ');
+    line(`    ‖ 并发组：${label}`);
+  }
+
+  // 回放：同样的代码，这次完成顺序与录制不同
+  const replayer = new Replayer({ trajectory: concTrajectory, policy: 'collect' });
+  await createAgent({ concurrentTools: true })(replayer);
+  replayer.finalize();
+
+  const verdict = verdictOf(replayer);
+  line(`  回放结论：${verdict.verdict}（证据 ${verdict.evidence}）`);
+  line(`  说明：${verdict.summary}`);
+  for (const f of verdict.findings) {
+    line(`      · [${f.code}] ${f.rule} — ${f.message}`);
+  }
+  line('  → v0.1.0 在这里会误报 STEP_ORDER_CHANGED / CONTAMINATED；');
+  line('    v0.2.0 识别出这两次调用本来就没有因果关系，只记一条 info，不阻断。');
   replayer.dispose();
 }
 

@@ -69,9 +69,16 @@ export function renderText(result) {
         );
       } else if (f.rule === 'STEP_ORDER_CHANGED') {
         lines.push(
-          `      录制第 ${d.fromIndex} 步应是 ${d.expected?.kind}:${d.expected?.name}，` +
-            `实际执行了 ${d.actual?.kind}:${d.actual?.name}`,
+          `      录制要求先执行 ${d.expected?.kind}:${d.expected?.name}，` +
+            `实际先执行了 ${d.actual?.kind}:${d.actual?.name}`,
         );
+      } else if (f.rule === 'CONCURRENT_REORDER') {
+        lines.push(
+          `      ${d.first?.kind}:${d.first?.name}（seq=${d.first?.seq}）与 ` +
+            `${d.second?.kind}:${d.second?.name}（seq=${d.second?.seq}）在录制时并发`,
+        );
+      } else if (f.rule === 'STEP_UNREACHABLE') {
+        lines.push(`      录制里的 seq=${d.seq} 步骤 "${d.name}" 没有被回放执行`);
       } else if (f.rule === 'UNCONTROLLED_CLOCK' || f.rule === 'UNCONTROLLED_NETWORK') {
         lines.push(`      ${d.filename}:${d.line}  ${d.text}`);
       } else if (d.filename) {
@@ -210,6 +217,21 @@ export function renderDiffText(diff) {
     `  相同 ${diff.counts.equal} · 变更 ${diff.counts.changed} · 新增 ${diff.counts.added} · 移除 ${diff.counts.removed}`,
   );
   lines.push(`  熵访问 A=${diff.entropy.a} B=${diff.entropy.b}`);
+  const conc = diff.concurrency;
+  if (conc) {
+    const modeLabel =
+      conc.mode === 'partial-order'
+        ? '偏序（已按规范序对齐）'
+        : conc.mode === 'linear'
+          ? '线性（轨迹没有时序信息，按数组序对齐）'
+          : '混合（两侧模式不同）';
+    lines.push(`  比对模式 ${modeLabel}`);
+    if (conc.a?.concurrentPairs || conc.b?.concurrentPairs) {
+      lines.push(
+        `  并发关系 A=${conc.a?.concurrentPairs ?? 0} 对 · B=${conc.b?.concurrentPairs ?? 0} 对`,
+      );
+    }
+  }
   lines.push('');
   if (diff.identical) {
     lines.push('两条轨迹完全一致。');

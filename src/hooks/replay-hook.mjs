@@ -15,7 +15,7 @@
  */
 
 import { readFileSync, writeFileSync } from 'node:fs';
-import { Replayer } from '../replayer.mjs';
+import { Replayer, isReplayedStatus } from '../replayer.mjs';
 import { parseTrajectory } from '../trajectory.mjs';
 import { judge } from '../verdict.mjs';
 import { setSession } from '../index.mjs';
@@ -52,7 +52,7 @@ if (trajPath && outPath) {
       replayer.finalize();
       const coverage = {
         recorded: replayer.events.length,
-        replayed: replayer.provenance.filter((p) => p.status === 'replayed').length,
+        replayed: replayer.provenance.filter((p) => isReplayedStatus(p.status)).length,
       };
       const verdict = judge(replayer.findings, { coverage });
       writeFileSync(

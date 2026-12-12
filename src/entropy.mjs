@@ -31,9 +31,37 @@ export const ENTROPY_SOURCES = Object.freeze([
   'process.hrtime.bigint',
 ]);
 
+/**
+ * 不受接管影响的高精度时钟（纳秒，单调递增）。
+ *
+ * 为什么需要它：录制器要测量每个步骤的**起止时刻**，
+ * 用来判断两个步骤是否并发（时间区间重叠 ⇒ 没有因果关系）。
+ *
+ * 这个时钟必须算"元数据"而不是"熵"：
+ * 如果它进熵账本，回放时账本会因为多出几次时钟读取而整体错位，
+ * 把"时钟读取次数不同"误报成"熵泄漏"。
+ *
+ * 所以这里在**模块加载时**抓一份原始引用，之后 installEntropy 打的补丁
+ * 影响不到它。前提是本模块先于任何第三方时钟补丁加载 ——
+ * Node 内置的 process.hrtime 一般不会被第三方替换。
+ */
+const RAW_HRTIME_BIGINT =
+  typeof process !== 'undefined' && process && typeof process.hrtime?.bigint === 'function'
+    ? process.hrtime.bigint.bind(process)
+    : null;
+
+/** 读取一次不受接管影响的时钟（纳秒）。 */
+export function rawNanos() {
+  if (RAW_HRTIME_BIGINT) return Number(RAW_HRTIME_BIGINT());
+  // 退化路径：process.uptime() 是毫秒精度，且不在接管清单里
+  if (typeof process !== 'undefined' && typeof process.uptime === 'function') {
+    return Math.round(process.uptime() * 1e6) * 1000;
+  }
+  return 0;
+}
+
 /** 熵源被接管不到时使用的确定性占位值。 */
-export function fallbackEntropyValue(source) {
-  switch (source) {
+export function fallbackEntropyValue(source) {  switch (source) {
     case 'Date.now':
       return 0;
     case 'Math.random':

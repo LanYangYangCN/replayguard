@@ -15,6 +15,7 @@
  */
 
 import { selectEntropy, selectEvents } from './trajectory.mjs';
+import { buildPlan, summarizePlan } from './concurrency.mjs';
 
 /** LCS DP 表的单元格上限，超出则降级。 */
 const MAX_LCS_CELLS = 4_000_000;
@@ -113,13 +114,23 @@ function greedyAlign(a, b) {
 /**
  * 比较两条轨迹。
  *
+ * v0.2.0：两条轨迹都先转成**规范序**再对齐。
+ *
+ * 为什么不能直接按数组序对齐：数组序是**完成序**。并发步骤谁先结束谁在前面，
+ * 同一份代码跑两次，完成序可能不同 —— 按数组序比对会把"完成顺序抖动"
+ * 报成"步骤顺序变了"，把真正的差异淹没在噪声里。
+ * 规范序把并发组内的顺序固定下来（字典序 tie-break），
+ * 于是"完成顺序抖动"不再产生差异，真正的差异照样浮出来。
+ *
  * @param {{header:object, items:object[]}} trajA
  * @param {{header:object, items:object[]}} trajB
  * @returns {object} diff 结果
  */
 export function diffTrajectories(trajA, trajB) {
-  const eventsA = selectEvents(trajA.items);
-  const eventsB = selectEvents(trajB.items);
+  const planA = buildPlan(selectEvents(trajA.items));
+  const planB = buildPlan(selectEvents(trajB.items));
+  const eventsA = planA.events;
+  const eventsB = planB.events;
 
   const pairs = lcsAlign(eventsA, eventsB);
   const ops = [];
@@ -170,6 +181,11 @@ export function diffTrajectories(trajA, trajB) {
     header: {
       a: trajA.header?.name ?? null,
       b: trajB.header?.name ?? null,
+    },
+    concurrency: {
+      a: summarizePlan(planA),
+      b: summarizePlan(planB),
+      mode: planA.mode === planB.mode ? planA.mode : 'mixed',
     },
   };
 }

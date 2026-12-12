@@ -7,8 +7,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { Recorder } from '../src/recorder.mjs';
-import { Replayer } from '../src/replayer.mjs';
+import { Replayer, FINDING_CODES } from '../src/replayer.mjs';
 import { judge } from '../src/verdict.mjs';
+import { AUDIT_CODES } from '../src/audit.mjs';
 import { parseTrajectory, verifyChain } from '../src/trajectory.mjs';
 import { createAgent } from '../examples/fixtures/agent-kit.mjs';
 
@@ -227,5 +228,23 @@ describe('端到端 · CLI', () => {
     const res = runCli(['show', out]);
     assert.equal(res.status, 0);
     assert.match(res.stdout, /llm:plan/);
+  });
+});
+
+describe('端到端 · 规则码一致性', () => {
+  test('回放规则码与审计规则码互不冲突', () => {
+    // 审计码占了 RG030–RG036；回放码必须避开。
+    // 这条断言是被真实踩出来的：v0.2.0 一度把并发重排写成 RG030，
+    // 与 UNCONTROLLED_CLOCK 撞号 —— 同一个码在两份报告里含义不同，
+    // CI 面板上根本分不清。
+    const replayCodes = Object.values(FINDING_CODES);
+    const auditCodes = Object.values(AUDIT_CODES);
+    const overlap = replayCodes.filter((c) => auditCodes.includes(c));
+    assert.deepEqual(overlap, [], `规则码冲突：${overlap.join(', ')}`);
+  });
+
+  test('回放规则码内部没有重复', () => {
+    const codes = Object.values(FINDING_CODES);
+    assert.equal(new Set(codes).size, codes.length, '同一个码不能对应两条规则');
   });
 });
