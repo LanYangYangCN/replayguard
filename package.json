@@ -1,0 +1,38 @@
+{
+  "name": "replayguard",
+  "version": "0.1.0",
+  "description": "智能体轨迹回放保真性门禁 —— 证明这次回放真的复现了原始运行，而不是编了一个故事",
+  "type": "module",
+  "main": "src/index.mjs",
+  "bin": {
+    "replayguard": "src/cli.mjs"
+  },
+  "engines": {
+    "node": ">=20.6.0"
+  },
+  "scripts": {
+    "test": "node --test",
+    "demo": "node examples/demo.mjs",
+    "lint": "node --check src/index.mjs && node --check src/cli.mjs && node --check src/replayer.mjs && node --check src/recorder.mjs"
+  },
+  "keywords": [
+    "llm",
+    "agent",
+    "replay",
+    "determinism",
+    "regression",
+    "testing",
+    "trace",
+    "ci"
+  ],
+  "license": "MIT",
+  "files": [
+    "src",
+    "examples",
+    "README.md",
+    "ARCHITECTURE.md",
+    "LICENSE"
+  ],
+  "dependencies": {},
+  "devDependencies": {}
+}
